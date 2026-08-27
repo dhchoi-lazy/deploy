@@ -27,10 +27,6 @@ name: Deploy (shared)
 on:
   workflow_call:
     inputs:
-      build_mode:
-        description: Deprecated and ignored; drop it from callers
-        type: string
-        default: registry
       port:
         description: Host port the app listens on (network_mode host or the published port)
         type: number
