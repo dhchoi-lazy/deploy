@@ -114,6 +114,8 @@ jobs:
 
       - name: Detect package manager
         id: pm
+        env:
+          PNPM_VERSION_INPUT: ${{ inputs.pnpm_version }}
         run: |
           set -euo pipefail
           if [[ -f pnpm-lock.yaml ]]; then pm=pnpm
@@ -121,12 +123,19 @@ jobs:
           elif [[ -f package-lock.json ]]; then pm=npm
           else echo "::error::no lockfile in $(pwd)"; exit 1; fi
           echo "pm=$pm" >> "$GITHUB_OUTPUT"
-          echo "package manager: $pm"
+          # pnpm/action-setup needs an explicit version when package.json has no
+          # packageManager field; fall back to the current major.
+          pnpm_version="$PNPM_VERSION_INPUT"
+          if [[ "$pm" == pnpm && -z "$pnpm_version" ]] && ! jq -e '.packageManager' package.json >/dev/null; then
+            pnpm_version=10
+          fi
+          echo "pnpm_version=$pnpm_version" >> "$GITHUB_OUTPUT"
+          echo "package manager: $pm ${pnpm_version:+(pnpm $pnpm_version)}"
 
       - uses: pnpm/action-setup@v4
         if: steps.pm.outputs.pm == 'pnpm'
         with:
-          version: ${{ inputs.pnpm_version }}
+          version: ${{ steps.pm.outputs.pnpm_version }}
           package_json_file: ${{ inputs.verify_dir }}/package.json
 
       - name: Enable corepack for yarn
