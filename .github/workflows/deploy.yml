@@ -74,6 +74,10 @@ on:
         description: pnpm version for verify when package.json has no packageManager field
         type: string
         default: ""
+      verify_env:
+        description: Extra KEY=VALUE lines exported to the verify job (placeholders for config that loads at import time)
+        type: string
+        default: ""
     secrets:
       SSH_HOST:
         required: true
@@ -95,8 +99,18 @@ jobs:
     defaults:
       run:
         working-directory: ${{ inputs.verify_dir }}
+    env:
+      # Placeholder so prisma/drizzle configs that read it at load time (generate,
+      # typecheck) do not abort; nothing in verify connects to a database.
+      DATABASE_URL: postgresql://placeholder:placeholder@127.0.0.1:5432/placeholder
     steps:
       - uses: actions/checkout@v5
+
+      - name: Export caller verify_env
+        if: inputs.verify_env != ''
+        env:
+          VERIFY_ENV: ${{ inputs.verify_env }}
+        run: printf '%s\n' "$VERIFY_ENV" | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' >> "$GITHUB_ENV"
 
       - name: Detect package manager
         id: pm
