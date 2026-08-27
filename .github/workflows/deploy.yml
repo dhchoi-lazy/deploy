@@ -1,0 +1,286 @@
+name: Deploy (shared)
+
+# Shared deploy workflow for every app on dhchoi-hk. Callers pass only the facts
+# that differ per app (port, Infisical project, migrate service, checks to
+# skip) and inherit the SSH secrets. Steps:
+#   verify  - typecheck / lint / test on the exact commit (each only if the
+#             package.json script exists)
+#   deploy  - skip if a newer commit already exists on the branch; otherwise ssh
+#             to the server: hard-reset the clone to this commit, render .env
+#             from Infisical, docker compose build, run migrations from the new
+#             image, docker compose up -d (no down: the old container serves
+#             until the new one replaces it), poll the health URL, prune old
+#             images.
+# The remote script is read fully from stdin and then executed as an argument,
+# so docker commands that read stdin cannot truncate it. Nothing runs with -x.
+#
+# Caller template:
+#   jobs:
+#     deploy:
+#       uses: dhchoi-lazy/deploy/.github/workflows/deploy.yml@main
+#       with:
+#         port: 3016
+#         infisical_project_id: <uuid>
+#       secrets: inherit
+
+on:
+  workflow_call:
+    inputs:
+      port:
+        description: Host port the app listens on (network_mode host or the published port)
+        type: number
+        required: true
+      health_path:
+        description: Path polled after cutover; any 2xx/3xx counts as healthy
+        type: string
+        default: /
+      app_dir:
+        description: Checkout directory on the server (default /home/dhchoi/projects/<repo>)
+        type: string
+        default: ""
+      infisical_project_id:
+        description: Infisical project whose prod env is rendered to .env before build (empty = keep server .env)
+        type: string
+        default: ""
+      migrate_service:
+        description: Compose service run once (docker compose run --rm) between build and up, e.g. a prisma migrate deploy stage
+        type: string
+        default: ""
+      verify:
+        description: Run the verify job before deploying
+        type: boolean
+        default: true
+      verify_dir:
+        description: Directory holding package.json for the verify job
+        type: string
+        default: .
+      typecheck:
+        description: Run the typecheck script in verify (if present)
+        type: boolean
+        default: true
+      lint:
+        description: Run the lint script in verify (if present)
+        type: boolean
+        default: true
+      test:
+        description: Run the test script in verify (if present)
+        type: boolean
+        default: true
+      node_version:
+        description: Node version for the verify job
+        type: string
+        default: "22"
+      pnpm_version:
+        description: pnpm version for verify when package.json has no packageManager field
+        type: string
+        default: ""
+    secrets:
+      SSH_HOST:
+        required: true
+      SSH_USER:
+        required: true
+      SSH_PRIVATE_KEY:
+        required: true
+
+env:
+  # dhchoi-hk host key, pinned so a runner never trusts an impostor on first use.
+  # Rotate here when the server is reinstalled: ssh-keyscan -t ed25519 <host>.
+  SERVER_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPjrBqTb/dv/DynHS+H1H7Ve8jl8mZGyytOJg/qFioyZ
+
+jobs:
+  verify:
+    if: inputs.verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ${{ inputs.verify_dir }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Detect package manager
+        id: pm
+        run: |
+          set -euo pipefail
+          if [[ -f pnpm-lock.yaml ]]; then pm=pnpm
+          elif [[ -f yarn.lock ]]; then pm=yarn
+          elif [[ -f package-lock.json ]]; then pm=npm
+          else echo "::error::no lockfile in $(pwd)"; exit 1; fi
+          echo "pm=$pm" >> "$GITHUB_OUTPUT"
+          echo "package manager: $pm"
+
+      - uses: pnpm/action-setup@v4
+        if: steps.pm.outputs.pm == 'pnpm'
+        with:
+          version: ${{ inputs.pnpm_version }}
+          package_json_file: ${{ inputs.verify_dir }}/package.json
+
+      - name: Enable corepack for yarn
+        if: steps.pm.outputs.pm == 'yarn'
+        run: corepack enable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: ${{ steps.pm.outputs.pm }}
+          cache-dependency-path: |
+            ${{ inputs.verify_dir }}/pnpm-lock.yaml
+            ${{ inputs.verify_dir }}/yarn.lock
+            ${{ inputs.verify_dir }}/package-lock.json
+
+      - name: Install
+        env:
+          PM: ${{ steps.pm.outputs.pm }}
+        run: |
+          set -euo pipefail
+          case "$PM" in
+            pnpm) pnpm install --frozen-lockfile ;;
+            yarn) yarn install --immutable ;;
+            npm)  npm ci ;;
+          esac
+
+      - name: Typecheck / lint / test
+        env:
+          PM: ${{ steps.pm.outputs.pm }}
+          RUN_TYPECHECK: ${{ inputs.typecheck }}
+          RUN_LINT: ${{ inputs.lint }}
+          RUN_TEST: ${{ inputs.test }}
+        run: |
+          set -euo pipefail
+          run_script() {
+            local name="$1" enabled="$2" body
+            if [[ "$enabled" != "true" ]]; then
+              echo "::notice::$name skipped (disabled by caller)"; return
+            fi
+            body="$(jq -r --arg s "$name" '.scripts[$s] // empty' package.json)"
+            if [[ -z "$body" || "$body" == *"no test specified"* ]]; then
+              echo "$name: no script, skipped"; return
+            fi
+            echo "::group::$PM run $name"
+            "$PM" run "$name"
+            echo "::endgroup::"
+          }
+          run_script typecheck "$RUN_TYPECHECK"
+          run_script lint "$RUN_LINT"
+          run_script test "$RUN_TEST"
+
+  deploy:
+    needs: verify
+    # Run when verify passed or was disabled; never when it failed or was cancelled.
+    if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One cutover per app at a time. Do not cancel an in-flight deploy; the
+    # freshness check below skips commits that a newer push already superseded.
+    concurrency:
+      group: deploy-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      APP_NAME: ${{ github.event.repository.name }}
+      APP_DIR: ${{ inputs.app_dir != '' && inputs.app_dir || format('/home/dhchoi/projects/{0}', github.event.repository.name) }}
+      PORT: ${{ inputs.port }}
+      HEALTH_PATH: ${{ inputs.health_path }}
+      INFISICAL_PROJECT_ID: ${{ inputs.infisical_project_id }}
+      MIGRATE_SERVICE: ${{ inputs.migrate_service }}
+    steps:
+      - name: Skip superseded commit
+        id: freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          deploy=true
+          if [[ "$GITHUB_REF_TYPE" == "branch" ]]; then
+            latest_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)"
+            if [[ "$latest_sha" != "$GITHUB_SHA" ]]; then
+              deploy=false
+              echo "::notice::Skipping superseded $GITHUB_REF_NAME deploy: latest=$latest_sha run=$GITHUB_SHA"
+              echo "### Deploy skipped" >> "$GITHUB_STEP_SUMMARY"
+              echo "A newer $GITHUB_REF_NAME commit exists; that run deploys instead." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare SSH
+        if: steps.freshness.outputs.deploy == 'true'
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s %s\n' "$SSH_HOST" "$SERVER_HOST_KEY" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host server
+            HostName $SSH_HOST
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ConnectTimeout 20
+            ServerAliveInterval 30
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Deploy on server
+        if: steps.freshness.outputs.deploy == 'true'
+        env:
+          SSH_USER: ${{ secrets.SSH_USER }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          ssh "$SSH_USER@server" \
+            env APP_NAME="$APP_NAME" APP_DIR="$APP_DIR" GIT_SHA="$GIT_SHA" \
+                PORT="$PORT" HEALTH_PATH="$HEALTH_PATH" \
+                INFISICAL_PROJECT_ID="$INFISICAL_PROJECT_ID" MIGRATE_SERVICE="$MIGRATE_SERVICE" \
+            'bash --norc -c '\''script="$(cat)"; exec bash --norc -euo pipefail -c "$script"'\''' <<'REMOTE'
+          echo "== deploy $APP_NAME ${GIT_SHA:0:12} -> $APP_DIR"
+          cd "$APP_DIR"
+
+          # The clone is a deploy artifact, never edited in place: hard-reset to
+          # the commit being deployed so local drift or a force-push cannot
+          # wedge the deploy. Untracked files (.env) are left alone.
+          git fetch --quiet origin
+          git reset --hard --quiet "$GIT_SHA"
+          echo "checked out $(git log -1 --format='%h %s')"
+
+          # Infisical prod is the env source of truth for onboarded apps; the
+          # render script writes KEY=VALUE atomically and refuses an empty result.
+          if [[ -n "$INFISICAL_PROJECT_ID" ]]; then
+            ~/infra/scripts/render-env-infisical.sh "$INFISICAL_PROJECT_ID" prod .env
+            chmod 600 .env
+          fi
+
+          # Build while the old container keeps serving.
+          docker compose build
+          if [[ -n "$MIGRATE_SERVICE" ]]; then
+            docker compose build "$MIGRATE_SERVICE"
+          fi
+
+          # Migrations run from the just-built image, before cutover, so new
+          # code never meets an old schema. Idempotent, never at container start.
+          if [[ -n "$MIGRATE_SERVICE" ]]; then
+            docker compose run --rm --no-deps "$MIGRATE_SERVICE"
+          fi
+
+          docker compose up -d --remove-orphans
+
+          # The container is up before the app has finished its first listen,
+          # so poll instead of a blind sleep; fail loudly with logs after ~90s.
+          url="http://127.0.0.1:${PORT}${HEALTH_PATH}"
+          for i in $(seq 1 45); do
+            if curl -sf -o /dev/null --max-time 5 "$url"; then
+              echo "healthy after ${i} attempt(s): $url"
+              break
+            fi
+            if [[ "$i" -eq 45 ]]; then
+              echo "::error::$APP_NAME did not become healthy at $url; recent logs:"
+              docker compose logs --tail=80 || true
+              exit 1
+            fi
+            sleep 2
+          done
+
+          docker image prune -af --filter "until=168h" | tail -n 1
+          echo "== deploy $APP_NAME done"
+          REMOTE
