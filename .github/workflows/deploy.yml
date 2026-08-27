@@ -28,21 +28,7 @@ on:
   workflow_call:
     inputs:
       build_mode:
-        description: Deprecated, ignored (registry mode is the only mode); drop it from callers
-        type: string
-        default: registry
-      port: 3016
-#         infisical_project_id: <uuid>
-
-on:
-  workflow_call:
-    inputs:
-      build_mode:
-        description: >-
-          server = GitHub runner ssh-es in and the server builds from its checkout;
-          registry = a self-hosted runner on dhchoi-hk builds, pushes sha-tagged images
-          to the local registry (127.0.0.1:12003) and deploys by pulling them
-          (the standard since 2026-08-27; server remains as a fallback)
+        description: Deprecated and ignored; drop it from callers
         type: string
         default: registry
       port:
@@ -97,94 +83,6 @@ on:
         description: Extra KEY=VALUE lines exported to the verify job (placeholders for config that loads at import time)
         type: string
         default: ""
-
-jobs:
-#     deploy:
-#       uses: dhchoi-lazy/deploy/.github/workflows/deploy.yml@main
-#       with:
-#         port: 3016
-#         infisical_project_id: <uuid>
-
-on:
-  workflow_call:
-    inputs:
-      build_mode:
-        description: Deprecated, ignored (registry mode is the only mode); drop it from callers
-        type: string
-        default: registry
-      port: 3016
-#         infisical_project_id: <uuid>
-
-on:
-  workflow_call:
-    inputs:
-      build_mode:
-        description: >-
-          server = GitHub runner ssh-es in and the server builds from its checkout;
-          registry = a self-hosted runner on dhchoi-hk builds, pushes sha-tagged images
-          to the local registry (127.0.0.1:12003) and deploys by pulling them
-          (the standard since 2026-08-27; server remains as a fallback)
-        type: string
-        default: registry
-      port:
-        description: Host port the app listens on (network_mode host or the published port)
-        type: number
-        required: true
-      health_path:
-        description: Path polled after cutover; any 2xx/3xx counts as healthy
-        type: string
-        default: /
-      app_dir:
-        description: Checkout directory on the server (default /home/dhchoi/projects/<repo>)
-        type: string
-        default: ""
-      infisical_project_id:
-        description: Infisical project whose prod env is rendered to .env before build (empty = keep server .env)
-        type: string
-        default: ""
-      migrate_service:
-        description: Compose service run once (docker compose run --rm) between build and up, e.g. a prisma migrate deploy stage
-        type: string
-        default: ""
-      verify:
-        description: Run the verify job before deploying
-        type: boolean
-        default: true
-      verify_dir:
-        description: Directory holding package.json for the verify job
-        type: string
-        default: .
-      typecheck:
-        description: Run the typecheck script in verify (if present)
-        type: boolean
-        default: true
-      lint:
-        description: Run the lint script in verify (if present)
-        type: boolean
-        default: true
-      test:
-        description: Run the test script in verify (if present)
-        type: boolean
-        default: true
-      node_version:
-        description: Node version for the verify job
-        type: string
-        default: "22"
-      pnpm_version:
-        description: pnpm version for verify when package.json has no packageManager field
-        type: string
-        default: ""
-      verify_env:
-        description: Extra KEY=VALUE lines exported to the verify job (placeholders for config that loads at import time)
-        type: string
-        default: ""
-    secrets:
-      SSH_HOST:
-        required: true
-      SSH_USER:
-        required: true
-      SSH_PRIVATE_KEY:
-        required: true
 
 jobs:
   verify:
@@ -282,7 +180,7 @@ jobs:
           run_script lint "$RUN_LINT"
           run_script test "$RUN_TEST"
 
-  # Both jobs below run on the per-repo self-hosted runner
+  # build and deploy run on the per-repo self-hosted runner
   # container on dhchoi-hk (~/infra/runners), which has the host docker socket
   # and /home/dhchoi/projects mounted, so paths and the daemon's image cache are
   # the server's own. Images are tagged sha-<sha> (immutable) and latest, and
