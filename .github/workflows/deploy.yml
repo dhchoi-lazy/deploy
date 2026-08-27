@@ -2,17 +2,19 @@ name: Deploy (shared)
 
 # Shared deploy workflow for every app on dhchoi-hk. Callers pass only the facts
 # that differ per app (port, Infisical project, migrate service, checks to
-# skip) and inherit the SSH secrets. Steps:
-#   verify  - typecheck / lint / test on the exact commit (each only if the
-#             package.json script exists)
-#   deploy  - skip if a newer commit already exists on the branch; otherwise ssh
-#             to the server: hard-reset the clone to this commit, render .env
-#             from Infisical, docker compose build, run migrations from the new
-#             image, docker compose up -d (no down: the old container serves
-#             until the new one replaces it), poll the health URL, prune old
-#             images.
-# The remote script is read fully from stdin and then executed as an argument,
-# so docker commands that read stdin cannot truncate it. Nothing runs with -x.
+# skip). Steps:
+#   verify  - typecheck / lint / test on a GitHub-hosted runner (each only if
+#             the package.json script exists)
+#   build   - on the repo's self-hosted runner container on dhchoi-hk: skip if a
+#             newer commit already exists on the branch; hard-reset the server
+#             clone to this commit, render .env from Infisical, docker compose
+#             build, push sha-<sha> and latest to the local registry
+#   deploy  - same runner: pin IMAGE_TAG in .env, pull, run migrations from the
+#             built image, docker compose up -d (no down: the old container
+#             serves until the new one replaces it), poll the health URL, prune
+#             old images.
+# Nothing here needs repository secrets: the runner lives on the server, and the
+# job token is enough to fetch the repo.
 #
 # Caller template:
 #   jobs:
@@ -21,7 +23,97 @@ name: Deploy (shared)
 #       with:
 #         port: 3016
 #         infisical_project_id: <uuid>
-#       secrets: inherit
+
+on:
+  workflow_call:
+    inputs:
+      build_mode:
+        description: Deprecated, ignored (registry mode is the only mode); drop it from callers
+        type: string
+        default: registry
+      port: 3016
+#         infisical_project_id: <uuid>
+
+on:
+  workflow_call:
+    inputs:
+      build_mode:
+        description: >-
+          server = GitHub runner ssh-es in and the server builds from its checkout;
+          registry = a self-hosted runner on dhchoi-hk builds, pushes sha-tagged images
+          to the local registry (127.0.0.1:12003) and deploys by pulling them
+          (the standard since 2026-08-27; server remains as a fallback)
+        type: string
+        default: registry
+      port:
+        description: Host port the app listens on (network_mode host or the published port)
+        type: number
+        required: true
+      health_path:
+        description: Path polled after cutover; any 2xx/3xx counts as healthy
+        type: string
+        default: /
+      app_dir:
+        description: Checkout directory on the server (default /home/dhchoi/projects/<repo>)
+        type: string
+        default: ""
+      infisical_project_id:
+        description: Infisical project whose prod env is rendered to .env before build (empty = keep server .env)
+        type: string
+        default: ""
+      migrate_service:
+        description: Compose service run once (docker compose run --rm) between build and up, e.g. a prisma migrate deploy stage
+        type: string
+        default: ""
+      verify:
+        description: Run the verify job before deploying
+        type: boolean
+        default: true
+      verify_dir:
+        description: Directory holding package.json for the verify job
+        type: string
+        default: .
+      typecheck:
+        description: Run the typecheck script in verify (if present)
+        type: boolean
+        default: true
+      lint:
+        description: Run the lint script in verify (if present)
+        type: boolean
+        default: true
+      test:
+        description: Run the test script in verify (if present)
+        type: boolean
+        default: true
+      node_version:
+        description: Node version for the verify job
+        type: string
+        default: "22"
+      pnpm_version:
+        description: pnpm version for verify when package.json has no packageManager field
+        type: string
+        default: ""
+      verify_env:
+        description: Extra KEY=VALUE lines exported to the verify job (placeholders for config that loads at import time)
+        type: string
+        default: ""
+
+jobs:
+#     deploy:
+#       uses: dhchoi-lazy/deploy/.github/workflows/deploy.yml@main
+#       with:
+#         port: 3016
+#         infisical_project_id: <uuid>
+
+on:
+  workflow_call:
+    inputs:
+      build_mode:
+        description: Deprecated, ignored (registry mode is the only mode); drop it from callers
+        type: string
+        default: registry
+      port: 3016
+#         infisical_project_id: <uuid>
 
 on:
   workflow_call:
@@ -93,11 +185,6 @@ on:
         required: true
       SSH_PRIVATE_KEY:
         required: true
-
-env:
-  # dhchoi-hk host key, pinned so a runner never trusts an impostor on first use.
-  # Rotate here when the server is reinstalled: ssh-keyscan -t ed25519 <host>.
-  SERVER_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPjrBqTb/dv/DynHS+H1H7Ve8jl8mZGyytOJg/qFioyZ
 
 jobs:
   verify:
@@ -195,129 +282,7 @@ jobs:
           run_script lint "$RUN_LINT"
           run_script test "$RUN_TEST"
 
-  deploy:
-    needs: verify
-    # Run when verify passed or was disabled; never when it failed or was cancelled.
-    if: always() && inputs.build_mode == 'server' && (needs.verify.result == 'success' || needs.verify.result == 'skipped')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    # One cutover per app at a time. Do not cancel an in-flight deploy; the
-    # freshness check below skips commits that a newer push already superseded.
-    concurrency:
-      group: deploy-${{ github.repository }}
-      cancel-in-progress: false
-    env:
-      APP_NAME: ${{ github.event.repository.name }}
-      APP_DIR: ${{ inputs.app_dir != '' && inputs.app_dir || format('/home/dhchoi/projects/{0}', github.event.repository.name) }}
-      PORT: ${{ inputs.port }}
-      HEALTH_PATH: ${{ inputs.health_path }}
-      INFISICAL_PROJECT_ID: ${{ inputs.infisical_project_id }}
-      MIGRATE_SERVICE: ${{ inputs.migrate_service }}
-    steps:
-      - name: Skip superseded commit
-        id: freshness
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          deploy=true
-          if [[ "$GITHUB_REF_TYPE" == "branch" ]]; then
-            latest_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)"
-            if [[ "$latest_sha" != "$GITHUB_SHA" ]]; then
-              deploy=false
-              echo "::notice::Skipping superseded $GITHUB_REF_NAME deploy: latest=$latest_sha run=$GITHUB_SHA"
-              echo "### Deploy skipped" >> "$GITHUB_STEP_SUMMARY"
-              echo "A newer $GITHUB_REF_NAME commit exists; that run deploys instead." >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
-          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
-
-      - name: Prepare SSH
-        if: steps.freshness.outputs.deploy == 'true'
-        env:
-          SSH_HOST: ${{ secrets.SSH_HOST }}
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          printf '%s %s\n' "$SSH_HOST" "$SERVER_HOST_KEY" > ~/.ssh/known_hosts
-          cat > ~/.ssh/config <<EOF
-          Host server
-            HostName $SSH_HOST
-            IdentityFile ~/.ssh/deploy_key
-            IdentitiesOnly yes
-            StrictHostKeyChecking yes
-            ConnectTimeout 20
-            ServerAliveInterval 30
-          EOF
-          chmod 600 ~/.ssh/config
-
-      - name: Deploy on server
-        if: steps.freshness.outputs.deploy == 'true'
-        env:
-          SSH_USER: ${{ secrets.SSH_USER }}
-          GIT_SHA: ${{ github.sha }}
-        run: |
-          ssh "$SSH_USER@server" \
-            env APP_NAME="$APP_NAME" APP_DIR="$APP_DIR" GIT_SHA="$GIT_SHA" \
-                PORT="$PORT" HEALTH_PATH="$HEALTH_PATH" \
-                INFISICAL_PROJECT_ID="$INFISICAL_PROJECT_ID" MIGRATE_SERVICE="$MIGRATE_SERVICE" \
-            'bash --norc -c '\''script="$(cat)"; exec bash --norc -euo pipefail -c "$script"'\''' <<'REMOTE'
-          echo "== deploy $APP_NAME ${GIT_SHA:0:12} -> $APP_DIR"
-          cd "$APP_DIR"
-
-          # The clone is a deploy artifact, never edited in place: hard-reset to
-          # the commit being deployed so local drift or a force-push cannot
-          # wedge the deploy. Untracked files (.env) are left alone.
-          git fetch --quiet origin
-          git reset --hard --quiet "$GIT_SHA"
-          echo "checked out $(git log -1 --format='%h %s')"
-
-          # Infisical prod is the env source of truth for onboarded apps; the
-          # render script writes KEY=VALUE atomically and refuses an empty result.
-          if [[ -n "$INFISICAL_PROJECT_ID" ]]; then
-            ~/infra/scripts/render-env-infisical.sh "$INFISICAL_PROJECT_ID" prod .env
-            chmod 600 .env
-          fi
-
-          # Build while the old container keeps serving.
-          docker compose build
-          if [[ -n "$MIGRATE_SERVICE" ]]; then
-            docker compose build "$MIGRATE_SERVICE"
-          fi
-
-          # Migrations run from the just-built image, before cutover, so new
-          # code never meets an old schema. Idempotent, never at container start.
-          if [[ -n "$MIGRATE_SERVICE" ]]; then
-            docker compose run --rm --no-deps "$MIGRATE_SERVICE"
-          fi
-
-          docker compose up -d --remove-orphans
-
-          # The container is up before the app has finished its first listen,
-          # so poll instead of a blind sleep; fail loudly with logs after ~90s.
-          url="http://127.0.0.1:${PORT}${HEALTH_PATH}"
-          for i in $(seq 1 45); do
-            if curl -sf -o /dev/null --max-time 5 "$url"; then
-              echo "healthy after ${i} attempt(s): $url"
-              break
-            fi
-            if [[ "$i" -eq 45 ]]; then
-              echo "::error::$APP_NAME did not become healthy at $url; recent logs:"
-              docker compose logs --tail=80 || true
-              exit 1
-            fi
-            sleep 2
-          done
-
-          docker image prune -af --filter "until=168h" | tail -n 1
-          echo "== deploy $APP_NAME done"
-          REMOTE
-
-  # ---------------------------------------------------------------------------
-  # build_mode: registry. Both jobs run on the per-repo self-hosted runner
+  # Both jobs below run on the per-repo self-hosted runner
   # container on dhchoi-hk (~/infra/runners), which has the host docker socket
   # and /home/dhchoi/projects mounted, so paths and the daemon's image cache are
   # the server's own. Images are tagged sha-<sha> (immutable) and latest, and
@@ -326,7 +291,8 @@ jobs:
   # (edit IMAGE_TAG, up -d) use the same artifact.
   build:
     needs: verify
-    if: always() && inputs.build_mode == 'registry' && (needs.verify.result == 'success' || needs.verify.result == 'skipped')
+    # Run when verify passed or was disabled; never when it failed or was cancelled.
+    if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped')
     runs-on: [self-hosted, dhchoi-hk]
     timeout-minutes: 40
     env:
@@ -388,7 +354,7 @@ jobs:
           IMAGE_TAG=latest docker compose --profile migrate push --quiet
           echo "pushed $IMAGE_TAG and latest for: $(docker compose --profile migrate config --images | tr '\n' ' ')"
 
-  deploy-registry:
+  deploy:
     needs: build
     if: needs.build.result == 'success'
     runs-on: [self-hosted, dhchoi-hk]
