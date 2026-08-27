@@ -380,8 +380,10 @@ jobs:
           # --profile migrate also builds/pushes the optional one-shot migrate image.
           docker compose --profile migrate build
           docker compose --profile migrate push --quiet
-          # Same layers, second tag: cached rebuild is instant.
-          IMAGE_TAG=latest docker compose --profile migrate build --quiet
+          # Same layers, second tag: cached rebuild is instant. Not --quiet: in
+          # quiet mode bake refuses build-time `network: host` (cdhdb) instead
+          # of granting it as the first build did.
+          IMAGE_TAG=latest docker compose --profile migrate build
           IMAGE_TAG=latest docker compose --profile migrate push --quiet
           echo "pushed $IMAGE_TAG and latest for: $(docker compose --profile migrate config --images | tr '\n' ' ')"
 
