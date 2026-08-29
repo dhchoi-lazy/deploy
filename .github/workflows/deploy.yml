@@ -250,9 +250,7 @@ jobs:
 
   deploy:
     needs: build
-    # `always()` is required when verify is disabled. Without it, GitHub's
-    # implicit success() skips this job because build has a skipped ancestor.
-    if: always() && needs.build.result == 'success'
+    if: needs.build.result == 'success'
     runs-on: [self-hosted, dhchoi-hk]
     timeout-minutes: 20
     concurrency:
