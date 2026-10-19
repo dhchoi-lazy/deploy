@@ -12,7 +12,8 @@ name: Deploy (shared)
 #   deploy  - same runner: pin IMAGE_TAG in .env, pull, run migrations from the
 #             built image, docker compose up -d (no down: the old container
 #             serves until the new one replaces it), poll the health URL, prune
-#             old images.
+#             old images. When the new image never turns healthy, put the tag
+#             that was serving before back (.env and up -d) and fail the job.
 # Nothing here needs repository secrets: the runner lives on the server, and the
 # job token is enough to fetch the repo.
 #
@@ -290,10 +291,24 @@ jobs:
             echo "::error::server checkout is at $(git rev-parse --short HEAD), expected ${GITHUB_SHA:0:12} (build job did not run here?)"
             exit 1
           fi
-          # Pin the deployed artifact for plain compose commands and rollbacks.
+          # The tag serving now, for the rollback below. The running containers
+          # are the truth (an Infisical render rewrites .env without IMAGE_TAG);
+          # .env is the fallback when nothing runs.
           touch .env; chmod 600 .env
-          sed -i '/^IMAGE_TAG=/d' .env
-          printf 'IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
+          prev_tag=""
+          for c in $(docker compose ps -q 2>/dev/null); do
+            t="$(docker inspect -f '{{.Config.Image}}' "$c")"
+            if [[ "${t##*:}" == sha-* ]]; then prev_tag="${t##*:}"; break; fi
+          done
+          [[ -n "$prev_tag" ]] || prev_tag="$(sed -n 's/^IMAGE_TAG=//p' .env | tail -n 1)"
+          echo "serving before: ${prev_tag:-none}"
+
+          # Pin the deployed artifact for plain compose commands and rollbacks.
+          pin_tag() {
+            sed -i '/^IMAGE_TAG=/d' .env
+            printf 'IMAGE_TAG=%s\n' "$1" >> .env
+          }
+          pin_tag "$IMAGE_TAG"
 
           docker compose --profile migrate pull --quiet
           # Migrations run from the built image, before cutover, so new code
@@ -304,17 +319,34 @@ jobs:
           docker compose up -d --remove-orphans
 
           url="http://127.0.0.1:${PORT}${HEALTH_PATH}"
-          for i in $(seq 1 45); do
-            if curl -sf -o /dev/null --max-time 5 "$url"; then
-              echo "healthy after ${i} attempt(s): $url"
-              break
+          healthy() {
+            for i in $(seq 1 45); do
+              if curl -sf -o /dev/null --max-time 5 "$url"; then
+                echo "healthy after ${i} attempt(s): $url"
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+          if ! healthy; then
+            echo "::error::$APP_NAME $IMAGE_TAG did not become healthy at $url; recent logs:"
+            docker compose logs --tail=80 || true
+            if [[ -n "$prev_tag" && "$prev_tag" != "$IMAGE_TAG" ]]; then
+              # Migrations already ran; schema rollbacks stay manual.
+              echo "== rolling back $APP_NAME to $prev_tag"
+              pin_tag "$prev_tag"
+              # The job env sets IMAGE_TAG, which outranks .env for compose.
+              IMAGE_TAG="$prev_tag" docker compose up -d --remove-orphans
+              if healthy; then
+                echo "::error::rolled back to $prev_tag, which is serving; $IMAGE_TAG is not deployed"
+              else
+                echo "::error::rollback to $prev_tag is not healthy either"
+              fi
+            else
+              echo "::error::no earlier tag to roll back to"
             fi
-            if [[ "$i" -eq 45 ]]; then
-              echo "::error::$APP_NAME did not become healthy at $url; recent logs:"
-              docker compose logs --tail=80 || true
-              exit 1
-            fi
-            sleep 2
-          done
+            exit 1
+          fi
           docker image prune -af --filter "until=168h" | tail -n 1
           echo "== deploy $APP_NAME done"
