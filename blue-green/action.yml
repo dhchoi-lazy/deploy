@@ -1,0 +1,7 @@
+name: Blue green deploy
+description: Switch a prepared host-network app behind its persistent gateway
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/deploy.sh"

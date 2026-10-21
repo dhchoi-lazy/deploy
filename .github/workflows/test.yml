@@ -1,0 +1,13 @@
+name: Test deployment
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  blue-green:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: shellcheck blue-green/deploy.sh
+      - run: python3 tests/blue-green.py

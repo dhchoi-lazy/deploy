@@ -10,10 +10,11 @@ name: Deploy (shared)
 #             clone to this commit, render .env from Infisical, docker compose
 #             build, push sha-<sha> and latest to the local registry
 #   deploy  - same runner: pin IMAGE_TAG in .env, pull, run migrations from the
-#             built image, docker compose up -d (no down: the old container
-#             serves until the new one replaces it), poll the health URL, prune
+#             built image, docker compose up -d, poll the health URL, prune
 #             old images. When the new image never turns healthy, put the tag
 #             that was serving before back (.env and up -d) and fail the job.
+# Opt-in blue_green uses a persistent gateway, readiness before cutover, and
+# request draining. It requires bootstrap and routing before the first deploy.
 # Nothing here needs repository secrets: the runner lives on the server, and the
 # job token is enough to fetch the repo.
 #
@@ -32,6 +33,18 @@ on:
         description: Host port the app listens on (network_mode host or the published port)
         type: number
         required: true
+      blue_green:
+        description: Opt into a pre-bootstrapped persistent gateway with two host-network app slots
+        type: boolean
+        default: false
+      blue_port:
+        description: Blue app slot port (blue_green only)
+        type: number
+        default: 0
+      green_port:
+        description: Green app slot port (blue_green only)
+        type: number
+        default: 0
       health_path:
         description: Path polled after cutover; any 2xx/3xx counts as healthy
         type: string
@@ -264,6 +277,8 @@ jobs:
       PORT: ${{ inputs.port }}
       HEALTH_PATH: ${{ inputs.health_path }}
       MIGRATE_SERVICE: ${{ inputs.migrate_service }}
+      BLUE_PORT: ${{ inputs.blue_port }}
+      GREEN_PORT: ${{ inputs.green_port }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Skip superseded commit
@@ -281,8 +296,16 @@ jobs:
           fi
           echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
 
+      - name: Check blue-green checkout
+        if: inputs.blue_green && steps.freshness.outputs.deploy == 'true'
+        run: test "$(git -C "$APP_DIR" rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Deploy through persistent gateway
+        if: inputs.blue_green && steps.freshness.outputs.deploy == 'true'
+        uses: dhchoi-lazy/deploy/blue-green@main
+
       - name: Deploy
-        if: steps.freshness.outputs.deploy == 'true'
+        if: ${{ !inputs.blue_green && steps.freshness.outputs.deploy == 'true' }}
         run: |
           set -euo pipefail
           cd "$APP_DIR"
