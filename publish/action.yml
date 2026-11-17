@@ -1,0 +1,28 @@
+name: Publish Compose images
+description: Build the release and publish its immutable and latest registry tags
+inputs:
+  verify-digests:
+    description: Verify an existing release instead of building or pushing
+    default: ""
+outputs:
+  image_tag:
+    description: Immutable tag to use when deploying this build
+    value: ${{ steps.publish.outputs.image_tag }}
+  digests:
+    description: JSON map of release image references to manifest digests
+    value: ${{ steps.publish.outputs.digests }}
+runs:
+  using: composite
+  steps:
+    - if: inputs.verify-digests == '' && env.INFISICAL_PROJECT_ID != ''
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/render.sh"
+    - id: publish
+      if: inputs.verify-digests == ''
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/publish.sh"
+    - if: inputs.verify-digests != ''
+      shell: bash
+      env:
+        DIGESTS: ${{ inputs.verify-digests }}
+      run: bash "$GITHUB_ACTION_PATH/verify.sh"

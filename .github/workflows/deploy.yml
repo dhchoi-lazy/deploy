@@ -8,7 +8,7 @@ name: Deploy (shared)
 #   build   - on the repo's self-hosted runner container on dhchoi-hk: skip if a
 #             newer commit already exists on the branch; hard-reset the server
 #             clone to this commit, render .env from Infisical, docker compose
-#             build, push sha-<sha> and latest to the local registry
+#             build, push a per-build sha-* tag and latest to the local registry
 #   deploy  - same runner: pin IMAGE_TAG in .env, pull, run migrations from the
 #             built image, docker compose up -d, poll the health URL, prune
 #             old images. When the new image never turns healthy, put the tag
@@ -82,9 +82,9 @@ on:
         type: boolean
         default: true
       node_version:
-        description: Node version for the verify job
+        description: Legacy Node version input (default 22 when there is no .node-version)
         type: string
-        default: "22"
+        default: ""
       pnpm_version:
         description: pnpm version for verify when package.json has no packageManager field
         type: string
@@ -93,8 +93,43 @@ on:
         description: Extra KEY=VALUE lines exported to the verify job (placeholders for config that loads at import time)
         type: string
         default: ""
+      build_contract_dockerfiles:
+        description: Newline-separated Dockerfile paths relative to build_contract_root (empty skips the check)
+        type: string
+        default: ""
+      build_contract_root:
+        description: Checkout-relative workspace root owning the build versions
+        type: string
+        default: .
+      build_contract_target:
+        description: Optional common build target for the selected Dockerfiles
+        type: string
+        default: ""
+      build_contract_args:
+        description: Optional newline-separated NAME=VALUE build arguments used to resolve image references
+        type: string
+        default: ""
+
+# Both server jobs use the same checkout and .env. Keep the lock across the
+# whole release so the next build cannot mutate them during cutover.
+concurrency:
+  group: deploy-${{ github.repository }}
+  cancel-in-progress: false
 
 jobs:
+  contract:
+    if: inputs.build_contract_dockerfiles != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dhchoi-lazy/deploy/check@main
+        with:
+          root: ${{ inputs.build_contract_root }}
+          dockerfiles: ${{ inputs.build_contract_dockerfiles }}
+          target: ${{ inputs.build_contract_target }}
+          build-args: ${{ inputs.build_contract_args }}
+
   verify:
     if: inputs.verify
     runs-on: ubuntu-latest
@@ -115,59 +150,77 @@ jobs:
           VERIFY_ENV: ${{ inputs.verify_env }}
         run: printf '%s\n' "$VERIFY_ENV" | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' >> "$GITHUB_ENV"
 
-      - name: Detect package manager
+      - name: Resolve toolchain
         id: pm
-        env:
-          PNPM_VERSION_INPUT: ${{ inputs.pnpm_version }}
-        run: |
-          set -euo pipefail
-          if [[ -f pnpm-lock.yaml ]]; then pm=pnpm
-          elif [[ -f yarn.lock ]]; then pm=yarn
-          elif [[ -f package-lock.json ]]; then pm=npm
-          else echo "::error::no lockfile in $(pwd)"; exit 1; fi
-          echo "pm=$pm" >> "$GITHUB_OUTPUT"
-          # pnpm/action-setup needs an explicit version when package.json has no
-          # packageManager field; fall back to the current major.
-          pnpm_version="$PNPM_VERSION_INPUT"
-          if [[ "$pm" == pnpm && -z "$pnpm_version" ]] && ! jq -e '.packageManager' package.json >/dev/null; then
-            pnpm_version=10
-          fi
-          echo "pnpm_version=$pnpm_version" >> "$GITHUB_OUTPUT"
-          echo "package manager: $pm ${pnpm_version:+(pnpm $pnpm_version)}"
-
-      - uses: pnpm/action-setup@v4
-        if: steps.pm.outputs.pm == 'pnpm'
+        uses: dhchoi-lazy/deploy/verify@main
         with:
-          version: ${{ steps.pm.outputs.pnpm_version }}
-          package_json_file: ${{ inputs.verify_dir }}/package.json
-
-      - name: Enable corepack for yarn
-        if: steps.pm.outputs.pm == 'yarn'
-        run: corepack enable
+          verify-dir: ${{ inputs.verify_dir }}
+          node-version: ${{ inputs.node_version }}
+          pnpm-version: ${{ inputs.pnpm_version }}
 
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ inputs.node_version }}
-          cache: ${{ steps.pm.outputs.pm }}
-          cache-dependency-path: |
-            ${{ inputs.verify_dir }}/pnpm-lock.yaml
-            ${{ inputs.verify_dir }}/yarn.lock
-            ${{ inputs.verify_dir }}/package-lock.json
+          node-version: ${{ steps.pm.outputs.node_version }}
+
+      - name: Set up package manager
+        id: cache
+        working-directory: ${{ steps.pm.outputs.install_dir }}
+        env:
+          PM: ${{ steps.pm.outputs.manager }}
+          PM_VERSION: ${{ steps.pm.outputs.manager_version }}
+        run: |
+          set -euo pipefail
+          case "$PM" in
+            pnpm)
+              npm install -g "pnpm@$PM_VERSION"
+              cache_dir="$(pnpm store path --silent)"
+              ;;
+            yarn)
+              # Node 25+ no longer includes Corepack. Yarn still uses it to
+              # select the pinned release from the workspace manifest.
+              if [[ ! -x "$(dirname "$(command -v node)")/corepack" ]]; then
+                npm install -g corepack@0.34.6
+              fi
+              corepack enable yarn
+              if [[ "$(yarn --version)" == 1.* ]]; then
+                cache_dir="$(yarn cache dir)"
+              else
+                cache_dir="$(yarn config get cacheFolder)"
+              fi
+              ;;
+            npm)
+              if [[ -n "$PM_VERSION" ]]; then npm install -g "npm@$PM_VERSION"; fi
+              cache_dir="$(npm config get cache)"
+              ;;
+          esac
+          printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.cache.outputs.dir }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.pm.outputs.manager }}-${{ hashFiles(steps.pm.outputs.lockfile) }}
 
       - name: Install
+        working-directory: ${{ steps.pm.outputs.install_dir }}
         env:
-          PM: ${{ steps.pm.outputs.pm }}
+          PM: ${{ steps.pm.outputs.manager }}
         run: |
           set -euo pipefail
           case "$PM" in
             pnpm) pnpm install --frozen-lockfile ;;
-            yarn) yarn install --immutable ;;
-            npm)  npm ci ;;
+            yarn)
+              if [[ "$(yarn --version)" == 1.* ]]; then
+                yarn install --frozen-lockfile
+              else
+                yarn install --immutable
+              fi
+              ;;
+            npm) npm ci ;;
           esac
 
       - name: Typecheck / lint / test
         env:
-          PM: ${{ steps.pm.outputs.pm }}
+          PM: ${{ steps.pm.outputs.manager }}
           RUN_TYPECHECK: ${{ inputs.typecheck }}
           RUN_LINT: ${{ inputs.lint }}
           RUN_TEST: ${{ inputs.test }}
@@ -193,21 +246,26 @@ jobs:
   # build and deploy run on the per-repo self-hosted runner
   # container on dhchoi-hk (~/infra/runners), which has the host docker socket
   # and /home/dhchoi/projects mounted, so paths and the daemon's image cache are
-  # the server's own. Images are tagged sha-<sha> (immutable) and latest, and
+  # the server's own. Images have a per-build sha-* tag and latest, and
   # pushed to the registry bound to 127.0.0.1:12003; the deploy job records the
   # tag in .env (IMAGE_TAG) so a plain `docker compose up -d` and a rollback
   # (edit IMAGE_TAG, up -d) use the same artifact.
   build:
-    needs: verify
-    # Run when verify passed or was disabled; never when it failed or was cancelled.
-    if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped')
+    needs: [contract, verify]
+    if: >-
+      ${{ !cancelled()
+      && (needs.contract.result == 'success' || needs.contract.result == 'skipped')
+      && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
     runs-on: [self-hosted, dhchoi-hk]
     timeout-minutes: 40
+    outputs:
+      image_tag: ${{ steps.publish.outputs.image_tag }}
+      digests: ${{ steps.publish.outputs.digests }}
     env:
       APP_NAME: ${{ github.event.repository.name }}
       APP_DIR: ${{ inputs.app_dir != '' && inputs.app_dir || format('/home/dhchoi/projects/{0}', github.event.repository.name) }}
       GIT_SHA: ${{ github.sha }}
-      IMAGE_TAG: sha-${{ github.sha }}
+      IMAGE_TAG: sha-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       INFISICAL_PROJECT_ID: ${{ inputs.infisical_project_id }}
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -238,42 +296,20 @@ jobs:
           git reset --hard --quiet "$GIT_SHA"
           echo "checked out $(git log -1 --format='%h %s')"
 
-      - name: Render .env from Infisical
-        if: steps.freshness.outputs.deploy == 'true' && env.INFISICAL_PROJECT_ID != ''
-        run: |
-          set -euo pipefail
-          cd "$APP_DIR"
-          /home/dhchoi/infra/scripts/render-env-infisical.sh "$INFISICAL_PROJECT_ID" prod .env
-          chmod 600 .env
-
       - name: Build and push images
+        id: publish
         if: steps.freshness.outputs.deploy == 'true'
-        run: |
-          set -euo pipefail
-          cd "$APP_DIR"
-          export IMAGE_TAG
-          # --profile migrate also builds/pushes the optional one-shot migrate image.
-          docker compose --profile migrate build
-          docker compose --profile migrate push --quiet
-          # Same layers, second tag: cached rebuild is instant. Not --quiet: in
-          # quiet mode bake refuses build-time `network: host` (cdhdb) instead
-          # of granting it as the first build did.
-          IMAGE_TAG=latest docker compose --profile migrate build
-          IMAGE_TAG=latest docker compose --profile migrate push --quiet
-          echo "pushed $IMAGE_TAG and latest for: $(docker compose --profile migrate config --images | tr '\n' ' ')"
+        uses: dhchoi-lazy/deploy/publish@main
 
   deploy:
     needs: build
-    if: needs.build.result == 'success'
+    if: needs.build.result == 'success' && needs.build.outputs.image_tag != '' && needs.build.outputs.digests != ''
     runs-on: [self-hosted, dhchoi-hk]
     timeout-minutes: 20
-    concurrency:
-      group: deploy-${{ github.repository }}
-      cancel-in-progress: false
     env:
       APP_NAME: ${{ github.event.repository.name }}
       APP_DIR: ${{ inputs.app_dir != '' && inputs.app_dir || format('/home/dhchoi/projects/{0}', github.event.repository.name) }}
-      IMAGE_TAG: sha-${{ github.sha }}
+      IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
       PORT: ${{ inputs.port }}
       HEALTH_PATH: ${{ inputs.health_path }}
       MIGRATE_SERVICE: ${{ inputs.migrate_service }}
@@ -296,6 +332,12 @@ jobs:
           fi
           echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
 
+      - name: Verify release digests before cutover
+        if: steps.freshness.outputs.deploy == 'true'
+        uses: dhchoi-lazy/deploy/publish@main
+        with:
+          verify-digests: ${{ needs.build.outputs.digests }}
+
       - name: Check blue-green checkout
         if: inputs.blue_green && steps.freshness.outputs.deploy == 'true'
         run: test "$(git -C "$APP_DIR" rev-parse HEAD)" = "$GITHUB_SHA"
@@ -306,70 +348,4 @@ jobs:
 
       - name: Deploy
         if: ${{ !inputs.blue_green && steps.freshness.outputs.deploy == 'true' }}
-        run: |
-          set -euo pipefail
-          cd "$APP_DIR"
-          echo "== deploy $APP_NAME $IMAGE_TAG -> $APP_DIR"
-          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
-            echo "::error::server checkout is at $(git rev-parse --short HEAD), expected ${GITHUB_SHA:0:12} (build job did not run here?)"
-            exit 1
-          fi
-          # The tag serving now, for the rollback below. The running containers
-          # are the truth (an Infisical render rewrites .env without IMAGE_TAG);
-          # .env is the fallback when nothing runs.
-          touch .env; chmod 600 .env
-          prev_tag=""
-          for c in $(docker compose ps -q 2>/dev/null); do
-            t="$(docker inspect -f '{{.Config.Image}}' "$c")"
-            if [[ "${t##*:}" == sha-* ]]; then prev_tag="${t##*:}"; break; fi
-          done
-          [[ -n "$prev_tag" ]] || prev_tag="$(sed -n 's/^IMAGE_TAG=//p' .env | tail -n 1)"
-          echo "serving before: ${prev_tag:-none}"
-
-          # Pin the deployed artifact for plain compose commands and rollbacks.
-          pin_tag() {
-            sed -i '/^IMAGE_TAG=/d' .env
-            printf 'IMAGE_TAG=%s\n' "$1" >> .env
-          }
-          pin_tag "$IMAGE_TAG"
-
-          docker compose --profile migrate pull --quiet
-          # Migrations run from the built image, before cutover, so new code
-          # never meets an old schema. Idempotent, never at container start.
-          if [[ -n "$MIGRATE_SERVICE" ]]; then
-            docker compose run --rm --no-deps "$MIGRATE_SERVICE"
-          fi
-          docker compose up -d --remove-orphans
-
-          url="http://127.0.0.1:${PORT}${HEALTH_PATH}"
-          healthy() {
-            for i in $(seq 1 45); do
-              if curl -sf -o /dev/null --max-time 5 "$url"; then
-                echo "healthy after ${i} attempt(s): $url"
-                return 0
-              fi
-              sleep 2
-            done
-            return 1
-          }
-          if ! healthy; then
-            echo "::error::$APP_NAME $IMAGE_TAG did not become healthy at $url; recent logs:"
-            docker compose logs --tail=80 || true
-            if [[ -n "$prev_tag" && "$prev_tag" != "$IMAGE_TAG" ]]; then
-              # Migrations already ran; schema rollbacks stay manual.
-              echo "== rolling back $APP_NAME to $prev_tag"
-              pin_tag "$prev_tag"
-              # The job env sets IMAGE_TAG, which outranks .env for compose.
-              IMAGE_TAG="$prev_tag" docker compose up -d --remove-orphans
-              if healthy; then
-                echo "::error::rolled back to $prev_tag, which is serving; $IMAGE_TAG is not deployed"
-              else
-                echo "::error::rollback to $prev_tag is not healthy either"
-              fi
-            else
-              echo "::error::no earlier tag to roll back to"
-            fi
-            exit 1
-          fi
-          docker image prune -af --filter "until=168h" | tail -n 1
-          echo "== deploy $APP_NAME done"
+        uses: dhchoi-lazy/deploy/deploy@main

@@ -1,0 +1,7 @@
+name: Deploy Compose release
+description: Migrate and switch a Compose app, restoring its previous tag on failure
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/deploy.sh"

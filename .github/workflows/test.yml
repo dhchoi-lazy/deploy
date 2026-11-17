@@ -4,6 +4,16 @@ on:
     branches: [main]
   pull_request:
 jobs:
+  shared-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: shellcheck -P SCRIPTDIR -x deploy/deploy.sh publish/*.sh tests/render.sh tests/release.sh
+      - run: python3 -B tests/toolchain.py
+      - run: bash tests/render.sh
+      - run: bash tests/release.sh
+
   blue-green:
     runs-on: ubuntu-latest
     timeout-minutes: 10

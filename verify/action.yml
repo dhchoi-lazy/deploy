@@ -1,0 +1,40 @@
+name: Resolve Node verification toolchain
+description: Find the Node version and package manager for a verification package
+inputs:
+  verify-dir:
+    description: Directory holding the package to verify
+    required: true
+  node-version:
+    description: Legacy Node version override or compatibility assertion
+    default: ""
+  pnpm-version:
+    description: Legacy pnpm version when packageManager is absent
+    default: ""
+outputs:
+  node_version:
+    description: Node version to install
+    value: ${{ steps.resolve.outputs.node_version }}
+  manager:
+    description: Package manager to run
+    value: ${{ steps.resolve.outputs.manager }}
+  manager_version:
+    description: Package manager version to install
+    value: ${{ steps.resolve.outputs.manager_version }}
+  lockfile:
+    description: Workspace-relative package manager lockfile
+    value: ${{ steps.resolve.outputs.lockfile }}
+  install_dir:
+    description: Package manager lockfile directory
+    value: ${{ steps.resolve.outputs.install_dir }}
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      env:
+        VERIFY_DIR: ${{ inputs.verify-dir }}
+        NODE_VERSION: ${{ inputs.node-version }}
+        PNPM_VERSION: ${{ inputs.pnpm-version }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/toolchain.py" "$GITHUB_WORKSPACE" "$VERIFY_DIR" \
+          "$NODE_VERSION" "$PNPM_VERSION" "$GITHUB_OUTPUT"

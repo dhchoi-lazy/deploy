@@ -1,0 +1,43 @@
+name: Check Docker build contract
+description: Check selected Dockerfiles against their declared workspace runtime and package manager
+inputs:
+  root:
+    description: Checkout-relative build contract workspace root
+    default: .
+  dockerfiles:
+    description: Newline-separated Dockerfile paths relative to root
+    required: true
+  target:
+    description: Common optional Docker build target
+    default: ""
+  build-args:
+    description: Optional newline-separated Docker build arguments as NAME=VALUE
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        CONTRACT_ROOT: ${{ inputs.root }}
+        CONTRACT_DOCKERFILES: ${{ inputs.dockerfiles }}
+        CONTRACT_TARGET: ${{ inputs.target }}
+        CONTRACT_ARGS: ${{ inputs.build-args }}
+      run: |
+        set -euo pipefail
+        args=(--project-root "$GITHUB_WORKSPACE/$CONTRACT_ROOT")
+        if [[ -n "$CONTRACT_TARGET" ]]; then args+=(--target "$CONTRACT_TARGET"); fi
+        while IFS= read -r arg; do
+          if [[ -n "$arg" ]]; then args+=(--build-arg="$arg"); fi
+        done <<< "$CONTRACT_ARGS"
+
+        files=0
+        while IFS= read -r file; do
+          if [[ -n "$file" ]]; then
+            python3 "$GITHUB_ACTION_PATH/check-build-contract.py" "${args[@]}" --dockerfile "$file"
+            files=$((files + 1))
+          fi
+        done <<< "$CONTRACT_DOCKERFILES"
+        if [[ "$files" == 0 ]]; then
+          echo "::error::build_contract_dockerfiles must include a Dockerfile path"
+          exit 1
+        fi
