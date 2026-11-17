@@ -3,12 +3,32 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   shared-release:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26.13.1
+          package-manager-cache: false
+      - name: Verify the exact Node installer and cache path
+        run: |
+          test "$(node --version)" = v26.13.1
+          mkdir -p "$RUNNER_TEMP/setup-node-probe"
+          node --version > "$RUNNER_TEMP/setup-node-probe/version"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/setup-node-probe
+          key: ${{ runner.os }}-${{ runner.arch }}-setup-node-probe-v26.13.1
       - run: shellcheck -P SCRIPTDIR -x deploy/deploy.sh publish/*.sh tests/render.sh tests/release.sh
       - run: python3 -B tests/toolchain.py
       - run: bash tests/render.sh
@@ -18,6 +38,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: shellcheck blue-green/deploy.sh
       - run: python3 tests/blue-green.py

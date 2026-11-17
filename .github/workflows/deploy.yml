@@ -110,6 +110,9 @@ on:
         type: string
         default: ""
 
+permissions:
+  contents: read
+
 # Both server jobs use the same checkout and .env. Keep the lock across the
 # whole release so the next build cannot mutate them during cutover.
 concurrency:
@@ -122,7 +125,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dhchoi-lazy/deploy/check@main
         with:
           root: ${{ inputs.build_contract_root }}
@@ -142,7 +147,9 @@ jobs:
       # typecheck) do not abort; nothing in verify connects to a database.
       DATABASE_URL: postgresql://placeholder:placeholder@127.0.0.1:5432/placeholder
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Export caller verify_env
         if: inputs.verify_env != ''
@@ -158,9 +165,10 @@ jobs:
           node-version: ${{ inputs.node_version }}
           pnpm-version: ${{ inputs.pnpm_version }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ steps.pm.outputs.node_version }}
+          package-manager-cache: false
 
       - name: Set up package manager
         id: cache
@@ -195,7 +203,7 @@ jobs:
           esac
           printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.cache.outputs.dir }}
           key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.pm.outputs.manager }}-${{ hashFiles(steps.pm.outputs.lockfile) }}
@@ -267,10 +275,11 @@ jobs:
       GIT_SHA: ${{ github.sha }}
       IMAGE_TAG: sha-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       INFISICAL_PROJECT_ID: ${{ inputs.infisical_project_id }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Skip superseded commit
         id: freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           deploy=true
@@ -286,6 +295,8 @@ jobs:
 
       - name: Check out the deployed commit on the server
         if: steps.freshness.outputs.deploy == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd "$APP_DIR"
@@ -315,10 +326,11 @@ jobs:
       MIGRATE_SERVICE: ${{ inputs.migrate_service }}
       BLUE_PORT: ${{ inputs.blue_port }}
       GREEN_PORT: ${{ inputs.green_port }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Skip superseded commit
         id: freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           deploy=true
