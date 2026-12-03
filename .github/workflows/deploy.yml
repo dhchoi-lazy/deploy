@@ -65,6 +65,10 @@ on:
         description: Run the verify job before deploying
         type: boolean
         default: true
+      verify_matrix:
+        description: Optional JSON matrix replacing typecheck/lint/test selection. Each include entry names a required script and optionally its Playwright package directory (browser_dir relative to install_dir).
+        type: string
+        default: ''
       verify_dir:
         description: Directory holding package.json for the verify job
         type: string
@@ -146,6 +150,10 @@ jobs:
 
   verify:
     if: inputs.verify
+    name: ${{ matrix.script || 'verify' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.verify_matrix || '{"include":[{"script":""}]}') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -243,17 +251,34 @@ jobs:
       # browser. Install it only when the checkout has Playwright and the
       # caller runs tests, with the Playwright version the lockfile pins.
       - name: Install Playwright browser
-        if: inputs.test
+        if: (inputs.verify_matrix == '' && inputs.test) || matrix.browser_dir != ''
         working-directory: ${{ steps.pm.outputs.install_dir }}
+        env:
+          BROWSER_DIR: ${{ matrix.browser_dir }}
         run: |
           set -euo pipefail
+          if [[ -n "$BROWSER_DIR" ]]; then
+            "$BROWSER_DIR/node_modules/.bin/playwright" install --with-deps chromium
+            exit 0
+          fi
           bin="$(find . -path '*/node_modules/.bin/playwright' -not -path '*/.pnpm/*' -print -quit)"
           if [[ -z "$bin" ]]; then
             echo "playwright: not installed, skipped"; exit 0
           fi
           "$bin" install --with-deps chromium
 
+      - name: Run required verification script
+        if: inputs.verify_matrix != ''
+        env:
+          PM: ${{ steps.pm.outputs.manager }}
+          SCRIPT: ${{ matrix.script }}
+        run: |
+          set -euo pipefail
+          jq -e --arg s "$SCRIPT" '.scripts[$s] | strings | length > 0' package.json > /dev/null
+          "$PM" run "$SCRIPT"
+
       - name: Typecheck / lint / test
+        if: inputs.verify_matrix == ''
         env:
           PM: ${{ steps.pm.outputs.manager }}
           RUN_TYPECHECK: ${{ inputs.typecheck }}
@@ -290,7 +315,7 @@ jobs:
     if: >-
       ${{ !cancelled()
       && (needs.contract.result == 'success' || needs.contract.result == 'skipped')
-      && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
+      && (needs.verify.result == 'success' || (!inputs.verify && needs.verify.result == 'skipped')) }}
     runs-on: [self-hosted, dhchoi-hk]
     timeout-minutes: 40
     outputs:
