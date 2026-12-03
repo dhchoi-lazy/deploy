@@ -22,6 +22,15 @@ while IFS= read -r image; do
   fi
 done < "$tmp/images"
 
+# Private @dhchoi-lazy packages: Compose files map NPMRC_FILE to the `npmrc`
+# build secret. Without the token it stays unset, as before.
+if [[ -n "${GH_PACKAGES_TOKEN:-}" ]]; then
+  chmod 700 "$tmp"
+  printf '//npm.pkg.github.com/:_authToken=%s\n' "$GH_PACKAGES_TOKEN" > "$tmp/npmrc"
+  chmod 600 "$tmp/npmrc"
+  export NPMRC_FILE="$tmp/npmrc"
+fi
+
 docker compose --profile migrate build
 # shellcheck disable=SC2016
 printf '### Images for `%s`\n\nBuild run `%s`, attempt `%s`\n\n' \

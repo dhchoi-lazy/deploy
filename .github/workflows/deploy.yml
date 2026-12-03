@@ -110,6 +110,15 @@ on:
         type: string
         default: ""
 
+    secrets:
+      gh_packages_token:
+        description: >-
+          Optional token with read:packages for private @dhchoi-lazy npm packages.
+          When set, verify writes it to the user npmrc and build passes it to
+          Compose as the npmrc build secret (NPMRC_FILE). Callers that do not
+          pass it build exactly as before.
+        required: false
+
 permissions:
   contents: read
 
@@ -212,8 +221,12 @@ jobs:
         working-directory: ${{ steps.pm.outputs.install_dir }}
         env:
           PM: ${{ steps.pm.outputs.manager }}
+          NODE_AUTH_TOKEN: ${{ secrets.gh_packages_token }}
         run: |
           set -euo pipefail
+          if [[ -n "${NODE_AUTH_TOKEN:-}" ]]; then
+            printf '//npm.pkg.github.com/:_authToken=%s\n' "$NODE_AUTH_TOKEN" >> "$HOME/.npmrc"
+          fi
           case "$PM" in
             pnpm) pnpm install --frozen-lockfile ;;
             yarn)
@@ -310,6 +323,8 @@ jobs:
       - name: Build and push images
         id: publish
         if: steps.freshness.outputs.deploy == 'true'
+        env:
+          GH_PACKAGES_TOKEN: ${{ secrets.gh_packages_token }}
         uses: dhchoi-lazy/deploy/publish@main
 
   deploy:
