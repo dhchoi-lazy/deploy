@@ -29,6 +29,9 @@ if [[ -n "${GH_PACKAGES_TOKEN:-}" ]]; then
   printf '//npm.pkg.github.com/:_authToken=%s\n' "$GH_PACKAGES_TOKEN" > "$tmp/npmrc"
   chmod 600 "$tmp/npmrc"
   export NPMRC_FILE="$tmp/npmrc"
+  # Compose builds through Bake, which refuses to read a secret file outside
+  # the build context unless the fs entitlement is granted.
+  export BUILDX_BAKE_ENTITLEMENTS_FS=0
 fi
 
 docker compose --profile migrate build
