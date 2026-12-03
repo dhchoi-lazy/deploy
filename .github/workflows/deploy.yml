@@ -66,7 +66,7 @@ on:
         type: boolean
         default: true
       verify_matrix:
-        description: Optional JSON matrix replacing typecheck/lint/test selection. Each include entry names a required script and optionally its Playwright package directory (browser_dir relative to install_dir).
+        description: Optional JSON matrix replacing typecheck/lint/test selection. Each entry names a script. Set stable_chromium to expose CHROMIUM_EXECUTABLE_PATH, or browser_dir for the package's bundled browser.
         type: string
         default: ''
       verify_dir:
@@ -250,6 +250,10 @@ jobs:
       # Vitest browser projects (Storybook story tests) need a Playwright
       # browser. Install it only when the checkout has Playwright and the
       # caller runs tests, with the Playwright version the lockfile pins.
+      - name: Install stable Chromium
+        if: matrix.stable_chromium == true
+        uses: dhchoi-lazy/deploy/chromium@main
+
       - name: Install Playwright browser
         if: (inputs.verify_matrix == '' && inputs.test) || matrix.browser_dir != ''
         working-directory: ${{ steps.pm.outputs.install_dir }}

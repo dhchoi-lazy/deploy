@@ -1,0 +1,19 @@
+name: Install stable Chromium
+description: Install Canonical's current stable Chromium and expose its executable to browser tests.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        if snap list chromium >/dev/null 2>&1; then
+          sudo snap refresh chromium --channel=latest/stable
+        else
+          sudo snap install chromium --channel=latest/stable
+        fi
+        /snap/bin/chromium --version
+        # The snap has a private /tmp. Browser and driver need the same profile directory.
+        profile_tmp="$HOME/snap/chromium/common/test-tmp"
+        mkdir -p "$profile_tmp"
+        echo "TMPDIR=$profile_tmp" >> "$GITHUB_ENV"
+        echo "CHROMIUM_EXECUTABLE_PATH=/snap/bin/chromium" >> "$GITHUB_ENV"
