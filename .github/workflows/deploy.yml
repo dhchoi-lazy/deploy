@@ -239,6 +239,20 @@ jobs:
             npm) npm ci ;;
           esac
 
+      # Vitest browser projects (Storybook story tests) need a Playwright
+      # browser. Install it only when the checkout has Playwright and the
+      # caller runs tests, with the Playwright version the lockfile pins.
+      - name: Install Playwright browser
+        if: inputs.test
+        working-directory: ${{ steps.pm.outputs.install_dir }}
+        run: |
+          set -euo pipefail
+          bin="$(find . -path '*/node_modules/.bin/playwright' -not -path '*/.pnpm/*' -print -quit)"
+          if [[ -z "$bin" ]]; then
+            echo "playwright: not installed, skipped"; exit 0
+          fi
+          "$bin" install --with-deps chromium
+
       - name: Typecheck / lint / test
         env:
           PM: ${{ steps.pm.outputs.manager }}
