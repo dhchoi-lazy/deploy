@@ -26,6 +26,9 @@ outputs:
   install_dir:
     description: Package manager lockfile directory
     value: ${{ steps.resolve.outputs.install_dir }}
+  verify_config:
+    description: Workspace-relative Feature Map config path, or empty when absent
+    value: ${{ steps.resolve.outputs.verify_config }}
 runs:
   using: composite
   steps:

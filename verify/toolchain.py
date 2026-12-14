@@ -12,6 +12,20 @@ LOCKFILES = {
     "npm": "package-lock.json",
 }
 
+VERIFY_CONFIG_PATHS = (
+    ".verify/features.yaml",
+    ".verify/features.yml",
+    "verify.features.yaml",
+    "verify.features.yml",
+)
+
+
+def detect_verify_config(root):
+    for candidate in VERIFY_CONFIG_PATHS:
+        if (root / candidate).is_file():
+            return candidate
+    return ""
+
 
 def matches(requested, pinned):
     requested = requested.removeprefix("v")
@@ -77,6 +91,7 @@ def resolve(root, verify_dir, node_input, pnpm_input):
         "manager_version": manager_version,
         "lockfile": str(lockfile.relative_to(root)),
         "install_dir": str(directory.relative_to(root)),
+        "verify_config": detect_verify_config(root),
     }
 
 

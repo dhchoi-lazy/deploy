@@ -29,8 +29,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/setup-node-probe
           key: ${{ runner.os }}-${{ runner.arch }}-setup-node-probe-v26.13.1
-      - run: shellcheck -P SCRIPTDIR -x deploy/deploy.sh publish/*.sh tests/render.sh tests/release.sh
+      - run: shellcheck -P SCRIPTDIR -x deploy/deploy.sh publish/*.sh verify/run/run.sh tests/render.sh tests/release.sh tests/verify-run.sh
       - run: python3 -B tests/toolchain.py
+      - run: bash tests/verify-run.sh
       - run: bash tests/render.sh
       - run: bash tests/release.sh
 

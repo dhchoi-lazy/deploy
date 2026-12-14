@@ -4,7 +4,8 @@ name: Deploy (shared)
 # that differ per app (port, Infisical project, migrate service, checks to
 # skip). Steps:
 #   verify  - typecheck / lint / test on a GitHub-hosted runner (each only if
-#             the package.json script exists)
+#             the package.json script exists), plus `verify run` when a Feature
+#             Map config exists at repository root
 #   build   - on the repo's self-hosted runner container on dhchoi-hk: skip if a
 #             newer commit already exists on the branch; hard-reset the server
 #             clone to this commit, render .env from Infisical, docker compose
@@ -255,7 +256,7 @@ jobs:
         uses: dhchoi-lazy/deploy/chromium@main
 
       - name: Install Playwright browser
-        if: (inputs.verify_matrix == '' && inputs.test) || matrix.browser_dir != ''
+        if: (inputs.verify_matrix == '' && (inputs.test || steps.pm.outputs.verify_config != '')) || matrix.browser_dir != ''
         working-directory: ${{ steps.pm.outputs.install_dir }}
         env:
           BROWSER_DIR: ${{ matrix.browser_dir }}
@@ -306,6 +307,19 @@ jobs:
           run_script typecheck "$RUN_TYPECHECK"
           run_script lint "$RUN_LINT"
           run_script test "$RUN_TEST"
+
+      - name: Run feature verification
+        if: steps.pm.outputs.verify_config != ''
+        uses: dhchoi-lazy/deploy/verify/run@main
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.gh_packages_token }}
+        with:
+          verify-config: ${{ steps.pm.outputs.verify_config }}
+          install-dir: ${{ steps.pm.outputs.install_dir }}
+          verify-dir: ${{ inputs.verify_dir }}
+          package-manager: ${{ steps.pm.outputs.manager }}
+          verify-matrix: ${{ inputs.verify_matrix }}
+          matrix-script: ${{ matrix.script }}
 
   # build and deploy run on the per-repo self-hosted runner
   # container on dhchoi-hk (~/infra/runners), which has the host docker socket

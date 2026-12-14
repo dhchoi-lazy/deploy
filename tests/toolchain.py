@@ -31,6 +31,7 @@ class ToolchainTests(unittest.TestCase):
             "manager_version": "12.21.0",
             "lockfile": "pnpm-lock.yaml",
             "install_dir": ".",
+            "verify_config": "",
         })
         with self.assertRaisesRegex(ValueError, r"node_version 22 conflicts .* \.node-version"):
             TOOLCHAIN.resolve(self.root, "apps/web", "22", "")
@@ -60,6 +61,72 @@ class ToolchainTests(unittest.TestCase):
         result = TOOLCHAIN.resolve(self.root, "apps/web", "", "")
         self.assertEqual(result["manager"], "npm")
         self.assertEqual(result["manager_version"], "11.7.0")
+
+    def test_verify_config_detection_order_and_absence(self):
+        (self.root / "pnpm-lock.yaml").touch()
+        (self.root / "package.json").write_text('{"packageManager":"pnpm@12.21.0"}')
+
+        # Absent: empty string (no behavior change for repos without a feature map).
+        self.assertEqual(TOOLCHAIN.resolve(self.root, "apps/web", "", "")["verify_config"], "")
+
+        # Config inside verify_dir is not treated as repo-root config.
+        (self.app / "verify.features.yaml").write_text("schemaVersion: verify.features/v1\n")
+        self.assertEqual(TOOLCHAIN.resolve(self.root, "apps/web", "", "")["verify_config"], "")
+
+        # All 4 repo-root candidates detected in priority order.
+        (self.root / "verify.features.yml").write_text("schemaVersion: verify.features/v1\n")
+        self.assertEqual(
+            TOOLCHAIN.resolve(self.root, "apps/web", "", "")["verify_config"],
+            "verify.features.yml",
+        )
+
+        (self.root / "verify.features.yaml").write_text("schemaVersion: verify.features/v1\n")
+        self.assertEqual(
+            TOOLCHAIN.resolve(self.root, "apps/web", "", "")["verify_config"],
+            "verify.features.yaml",
+        )
+
+        (self.root / ".verify").mkdir()
+        (self.root / ".verify/features.yml").write_text("schemaVersion: verify.features/v1\n")
+        self.assertEqual(
+            TOOLCHAIN.resolve(self.root, "apps/web", "", "")["verify_config"],
+            ".verify/features.yml",
+        )
+
+        # A directory with a candidate name is ignored, falling through to the next file.
+        (self.root / ".verify/features.yaml").mkdir()
+        self.assertEqual(
+            TOOLCHAIN.resolve(self.root, "apps/web", "", "")["verify_config"],
+            ".verify/features.yml",
+        )
+        (self.root / ".verify/features.yaml").rmdir()
+
+        (self.root / ".verify/features.yaml").write_text("schemaVersion: verify.features/v1\n")
+        self.assertEqual(
+            TOOLCHAIN.resolve(self.root, "apps/web", "", "")["verify_config"],
+            ".verify/features.yaml",
+        )
+
+    def test_cli_writes_verify_config_output(self):
+        import subprocess
+        import sys
+
+        (self.root / "pnpm-lock.yaml").touch()
+        (self.root / "package.json").write_text('{"packageManager":"pnpm@12.21.0"}')
+        out_empty = self.root / "out-empty.txt"
+        subprocess.run(
+            [sys.executable, "-B", str(MODULE), str(self.root), "apps/web", "", "", str(out_empty)],
+            check=True,
+        )
+        self.assertIn("verify_config=\n", out_empty.read_text())
+
+        (self.root / "verify.features.yaml").write_text("schemaVersion: verify.features/v1\n")
+        out_present = self.root / "out-present.txt"
+        subprocess.run(
+            [sys.executable, "-B", str(MODULE), str(self.root), "apps/web", "", "", str(out_present)],
+            check=True,
+        )
+        self.assertIn("verify_config=verify.features.yaml\n", out_present.read_text())
 
 
 if __name__ == "__main__":

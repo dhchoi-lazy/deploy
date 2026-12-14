@@ -1,0 +1,38 @@
+name: Run feature verification
+description: Run verify when a Feature Map config exists at the repository root
+inputs:
+  verify-config:
+    description: Workspace-relative Feature Map config path (auto-detected when empty)
+    default: ""
+  install-dir:
+    description: Workspace-relative package manager lockfile directory
+    default: .
+  verify-dir:
+    description: Workspace-relative verification package directory
+    default: .
+  package-manager:
+    description: Resolved package manager (pnpm, yarn, or npm)
+    default: ""
+  verify-package:
+    description: Pinned fallback package spec when verify is not installed in the repository
+    default: "@dhchoi-lazy/verify@0.1.0"
+  verify-matrix:
+    description: Optional verify_matrix JSON string from the caller workflow
+    default: ""
+  matrix-script:
+    description: Current verify_matrix script entry name
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        WORKSPACE: ${{ github.workspace }}
+        VERIFY_CONFIG: ${{ inputs.verify-config }}
+        INSTALL_DIR: ${{ inputs.install-dir }}
+        VERIFY_DIR: ${{ inputs.verify-dir }}
+        PM: ${{ inputs.package-manager }}
+        VERIFY_PACKAGE: ${{ inputs.verify-package }}
+        VERIFY_MATRIX: ${{ inputs.verify-matrix }}
+        MATRIX_SCRIPT: ${{ inputs.matrix-script }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh"
