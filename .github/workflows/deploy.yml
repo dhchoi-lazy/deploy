@@ -395,7 +395,8 @@ jobs:
     needs: build
     if: needs.build.result == 'success' && needs.build.outputs.image_tag != '' && needs.build.outputs.digests != ''
     runs-on: [self-hosted, dhchoi-hk]
-    timeout-minutes: 20
+    # Blue-green can wait for two drains of about 16 minutes each.
+    timeout-minutes: ${{ inputs.blue_green && 50 || 20 }}
     env:
       APP_NAME: ${{ github.event.repository.name }}
       APP_DIR: ${{ inputs.app_dir != '' && inputs.app_dir || format('/home/dhchoi/projects/{0}', github.event.repository.name) }}
