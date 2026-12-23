@@ -5,7 +5,9 @@ set -Eeuo pipefail
 : "${APP_NAME:?}" "${APP_DIR:?}" "${PORT:?}" "${BLUE_PORT:?}" "${GREEN_PORT:?}"
 HEALTH_PATH="${HEALTH_PATH:-/}"
 GATEWAY_IMAGE="${GATEWAY_IMAGE:-nginx@sha256:970364228b1e4f932abc22d321932816782cca8a20b85a77552a7cfe9acfb3b5}"
-DRAIN_SECONDS="${DRAIN_SECONDS:-600}"
+# How long a retired nginx worker may finish its requests. Keep it above the
+# 900s proxy timeouts, so only streams that never go quiet reach the limit.
+DRAIN_SECONDS="${DRAIN_SECONDS:-930}"
 HEALTH_ATTEMPTS="${HEALTH_ATTEMPTS:-45}"
 [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]]
 for number in "$PORT" "$BLUE_PORT" "$GREEN_PORT" "$DRAIN_SECONDS" "$HEALTH_ATTEMPTS"; do
@@ -33,6 +35,7 @@ write_config() {
   cat > "$target" <<NGINX
 # active-slot: $slot
 worker_processes 2;
+worker_shutdown_timeout ${DRAIN_SECONDS}s;
 pid /tmp/nginx.pid;
 error_log /dev/stderr notice;
 events { worker_connections 1024; }
@@ -72,12 +75,30 @@ drained() {
   processes="$(docker top "$gateway" -eo pid,args)" || return 1
   [[ "$processes" != *'worker process is shutting down'* ]]
 }
-wait_drain() {
-  local start=$SECONDS
+drained_within() {
+  local limit="$1" start=$SECONDS
   while ! drained; do
-    if ((SECONDS - start >= DRAIN_SECONDS)); then return 1; fi
+    if ((SECONDS - start >= limit)); then return 1; fi
     sleep 2
   done
+}
+close_retired() {
+  docker exec -i "$gateway" sh -s <<'SH'
+for process in /proc/[0-9]*; do
+  case "$(tr '\0' ' ' 2>/dev/null < "$process/cmdline")" in
+    'nginx: worker process is shutting down'*) kill -TERM "${process#/proc/}" ;;
+  esac
+done
+SH
+}
+wait_drain() {
+  # nginx closes what is left at DRAIN_SECONDS; allow a little longer to see it.
+  if drained_within "$((DRAIN_SECONDS + 10))"; then return 0; fi
+  # A worker keeps the config it started with, so one from before
+  # worker_shutdown_timeout never closes a stream. Apply the same limit here.
+  echo "Closing requests still open after ${DRAIN_SECONDS}s"
+  close_retired || return 1
+  drained_within 10
 }
 if [[ "${1:-}" == bootstrap ]]; then
   if docker inspect "$gateway" >/dev/null 2>&1; then
