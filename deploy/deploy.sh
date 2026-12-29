@@ -6,6 +6,15 @@ if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
   echo "::error::server checkout is at $(git rev-parse --short HEAD), expected ${GITHUB_SHA:0:12} (build job did not run here?)"
   exit 1
 fi
+# Every port here has to answer before the release counts as healthy.
+urls=()
+for port in $PORT ${ALSO_PORTS:-}; do
+  if [[ ! "$port" =~ ^[1-9][0-9]*$ ]]; then
+    echo "::error::not a port: $port"
+    exit 1
+  fi
+  urls+=("http://127.0.0.1:${port}${HEALTH_PATH}")
+done
 # The tag serving now, for the rollback below. The running containers
 # are the truth;
 # .env is the fallback when nothing runs.
@@ -48,19 +57,24 @@ if [[ -n "$MIGRATE_SERVICE" ]]; then
 fi
 pin_tag "$IMAGE_TAG"
 
-url="http://127.0.0.1:${PORT}${HEALTH_PATH}"
 healthy() {
+  local i url waiting
   for i in $(seq 1 45); do
-    if curl -sf -o /dev/null --max-time 5 "$url"; then
-      echo "healthy after ${i} attempt(s): $url"
+    waiting=()
+    for url in "${urls[@]}"; do
+      curl -sf -o /dev/null --max-time 5 "$url" || waiting+=("$url")
+    done
+    if [[ ${#waiting[@]} -eq 0 ]]; then
+      echo "healthy after ${i} attempt(s): ${urls[*]}"
       return 0
     fi
     sleep 2
   done
+  echo "::error::not healthy: ${waiting[*]}"
   return 1
 }
 if ! docker compose up -d --remove-orphans || ! healthy; then
-  echo "::error::$APP_NAME $IMAGE_TAG did not become healthy at $url; recent logs:"
+  echo "::error::$APP_NAME $IMAGE_TAG did not become healthy; recent logs:"
   docker compose logs --tail=80 || true
   if [[ -n "$prev_tag" && "$prev_tag" != "$IMAGE_TAG" ]]; then
     # Migrations already ran; schema rollbacks stay manual.

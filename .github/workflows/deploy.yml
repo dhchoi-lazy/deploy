@@ -46,6 +46,10 @@ on:
         description: Green app slot port (blue_green only)
         type: number
         default: 0
+      also_ports:
+        description: Space-separated ports of further apps in the same Compose project that must answer health_path too (not used with blue_green)
+        type: string
+        default: ""
       health_path:
         description: Path polled after cutover; any 2xx/3xx counts as healthy
         type: string
@@ -402,6 +406,7 @@ jobs:
       APP_DIR: ${{ inputs.app_dir != '' && inputs.app_dir || format('/home/dhchoi/projects/{0}', github.event.repository.name) }}
       IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
       PORT: ${{ inputs.port }}
+      ALSO_PORTS: ${{ inputs.also_ports }}
       HEALTH_PATH: ${{ inputs.health_path }}
       MIGRATE_SERVICE: ${{ inputs.migrate_service }}
       BLUE_PORT: ${{ inputs.blue_port }}
