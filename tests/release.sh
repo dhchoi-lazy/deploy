@@ -87,7 +87,7 @@ bash "$repo/publish/publish.sh"
 first_digests="$(sed -n 's/^digests=//p' "$GITHUB_OUTPUT")"
 [[ "$(jq length <<< "$first_digests")" == 2 ]]
 DIGESTS="$first_digests" bash "$repo/publish/verify.sh"
-bash "$repo/deploy/deploy.sh"
+ALSO_PORTS="$PORT" bash "$repo/deploy/deploy.sh"
 [[ "$(curl -fsS "http://127.0.0.1:$PORT/health")" == "previous-release" ]]
 
 export IMAGE_TAG="$second" SITE=bad GITHUB_RUN_ATTEMPT=2
@@ -132,4 +132,9 @@ assert cutover == [
     (first, "compose up -d --remove-orphans"),
 ], cutover
 PY
+
+if IMAGE_TAG="$first" ALSO_PORTS=19694 bash "$repo/deploy/deploy.sh"; then
+  echo 'Expected a release whose second app does not answer to fail' >&2
+  exit 1
+fi
 echo 'Single-build publishing, digest preflight, migration order, and live rollback passed.'
