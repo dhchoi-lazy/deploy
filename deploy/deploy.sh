@@ -8,12 +8,12 @@ if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
 fi
 # Every port here has to answer before the release counts as healthy.
 urls=()
-for port in $PORT ${ALSO_PORTS:-}; do
-  if [[ ! "$port" =~ ^[1-9][0-9]*$ ]]; then
-    echo "::error::not a port: $port"
+for candidate in $PORT ${ALSO_PORTS:-}; do
+  if [[ ! "$candidate" =~ ^[1-9][0-9]*$ ]]; then
+    echo "::error::not a port: $candidate"
     exit 1
   fi
-  urls+=("http://127.0.0.1:${port}${HEALTH_PATH}")
+  urls+=("http://127.0.0.1:${candidate}${HEALTH_PATH}")
 done
 # The tag serving now, for the rollback below. The running containers
 # are the truth;
